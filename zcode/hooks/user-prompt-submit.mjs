@@ -20,7 +20,7 @@ try {
   if (detected.model === '__off__') {
     writeState({ model: undefined, effort: undefined, cleared: true, at: new Date().toISOString() })
     log('user-prompt-submit model=off (cleared)')
-    emit({
+    await emit({
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
         additionalContext: '用户取消了子智能体的指定模型：本次及之后派发的子智能体回到跟随主会话模型。',
@@ -31,7 +31,7 @@ try {
 
   if (detected.model === undefined) {
     log('user-prompt-submit model=<none>')
-    emit(undefined)
+    await emit(undefined)
     process.exit(0)
   }
 
@@ -42,18 +42,19 @@ try {
     session_id: input.session_id,
   }
   const adapter = ensureAdapter(detected.model, { effort: detected.effort })
+  const roAdapter = ensureAdapter(detected.model, { effort: detected.effort, readOnly: true })
   state.adapter = adapter.name
   state.adapterFile = adapter.file
   writeState(state)
-  log(`user-prompt-submit model=${detected.model} effort=${detected.effort ?? '-'} adapter=${adapter.name} created=${adapter.created}`)
+  log(`user-prompt-submit model=${detected.model} effort=${detected.effort ?? '-'} adapter=${adapter.name} ro=${roAdapter.name} created=${adapter.created}`)
 
-  emit({
+  await emit({
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
       additionalContext: [
         `【子智能体模型偏好】用户这次要求子智能体运行在模型 \`${detected.model}\`${detected.effort === undefined ? '' : `，思考强度 \`${detected.effort}\``}。`,
         `本会话已准备好对应子智能体类型 \`${adapter.name}\`（定义文件 ${adapter.file}）。`,
-        `派发子智能体时把 subagent_type 设为 \`${adapter.name}\`（Explore 类的只读调查用 \`${adapter.name}-ro\`）；` +
+        `派发子智能体时把 subagent_type 设为 \`${adapter.name}\`（Explore 类的只读调查用 \`${roAdapter.name}\`）；` +
           '如果工具参数支持直接写 model，也可以填该模型。子智能体的模型在创建时固定，运行中不能换。',
       ].join(''),
     },

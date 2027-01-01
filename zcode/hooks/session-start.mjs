@@ -15,6 +15,7 @@ try {
     const state = readState()
     if (typeof state.model === 'string' && state.model !== '' && state.model !== '__off__') {
       const adapter = ensureAdapter(state.model, { effort: state.effort })
+      ensureAdapter(state.model, { effort: state.effort, readOnly: true })
       state.adapter = adapter.name
       writeState(state)
       log(`session-start source=${source} state=kept model=${state.model} adapter=${adapter.name}`)
@@ -22,7 +23,7 @@ try {
       log(`session-start source=${source} state=empty`)
     }
   }
-  emit(undefined)
+  await emit(undefined)
 } catch (error) {
   log(`session-start failed: ${error?.message ?? error}`)
 }

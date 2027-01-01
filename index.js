@@ -12,7 +12,7 @@
  *   subagent_models  —— 列出本机已配置的 provider / model / 思考强度
  */
 
-import { matchRoute, normalizeEffort } from './lib/resolve.js'
+import { matchRoute, normalizeEffort, normalizeToken, splitEffort } from './lib/resolve.js'
 
 /** defineTool 拿不到时退化成恒等函数：普通对象同样能被 ctx.tools.register 接受。 */
 let defineTool = definition => definition
@@ -54,7 +54,9 @@ async function listRoutes(llm) {
   const rows = []
   let providers = []
   try {
-    providers = typeof llm.listProviders === 'function' ? llm.listProviders() : []
+    // listProviders 可能是同步也可能是异步，统一 await
+    const listed = typeof llm.listProviders === 'function' ? await llm.listProviders() : []
+    providers = Array.isArray(listed) ? listed : []
   } catch {
     providers = []
   }
@@ -140,11 +142,45 @@ export function apply(ctx, config = {}) {
       const rows = await listRoutes(llm)
       let route
       let effort = normalizeEffort(args.reasoning_effort)
-      const wantsPair = typeof args.provider === 'string' && args.provider !== '' && !String(args.model).includes('/')
-      if (wantsPair) {
-        route = { provider: args.provider, model: String(args.model).trim() }
+      const explicitProvider = typeof args.provider === 'string' ? args.provider.trim() : ''
+      const rawModel = String(args.model ?? '').trim()
+      if (explicitProvider !== '') {
+        const scoped = rows.filter(row => row.provider === explicitProvider || normalizeToken(row.provider) === normalizeToken(explicitProvider))
+        const slash = rawModel.indexOf('/')
+        const hasSamePrefix = slash > 0 && normalizeToken(rawModel.slice(0, slash).trim()) === normalizeToken(explicitProvider)
+        const modelInput = hasSamePrefix ? rawModel.slice(slash + 1).trim() : rawModel
+        // 先查不拆 @ 的精确 id（兼容含 @ 的真实模型 id，如 Vertex 的 model@20240620）
+        const exactRaw = scoped.find(row => row.model === modelInput)
+        if (exactRaw !== undefined) {
+          route = { provider: exactRaw.provider, model: exactRaw.model }
+        } else {
+          // model 里也可能带 @effort（如 "glm-5.3@high"），拆掉再当模型 id 用
+          const split = splitEffort(modelInput)
+          if (split.body === '') {
+            throw new Error(`没有给出模型名\n\n本机可用模型：\n${renderRoutes(rows, 60)}`)
+          }
+          const exactSplit = scoped.find(row => row.model === split.body)
+          if (exactSplit !== undefined) {
+            route = { provider: exactSplit.provider, model: exactSplit.model }
+            effort = effort ?? split.effort
+          } else if (scoped.length > 0) {
+            const matched = matchRoute(`${scoped[0].provider}/${modelInput}`, scoped)
+            if (matched.route !== undefined) {
+              route = matched.route
+              effort = effort ?? matched.effort
+            } else if (matched.ambiguous) {
+              throw new Error(`${matched.error}\n\n本机可用模型：\n${renderRoutes(scoped, 60)}`)
+            } else {
+              route = { provider: scoped[0].provider, model: split.body }
+              effort = effort ?? split.effort
+            }
+          } else {
+            route = { provider: explicitProvider, model: split.body }
+            effort = effort ?? split.effort
+          }
+        }
       } else {
-        const matched = matchRoute(args.model, rows)
+        const matched = matchRoute(rawModel, rows)
         if (matched.error) {
           throw new Error(`${matched.error}\n\n本机可用模型：\n${renderRoutes(rows, 60)}`)
         }
@@ -235,26 +271,33 @@ export function apply(ctx, config = {}) {
       const rows = await listRoutes(llm)
       if (rows.length === 0) return '当前没有任何已配置的模型（profile 里没有可用的 llm provider）。'
 
-      if (typeof args.provider === 'string' && args.provider !== '') {
-        const scoped = rows.filter(row => row.provider === args.provider)
+      const providerFilter = typeof args.provider === 'string' ? args.provider.trim() : ''
+      if (providerFilter !== '') {
+        const scoped = rows.filter(row => row.provider === providerFilter || normalizeToken(row.provider) === normalizeToken(providerFilter))
         if (scoped.length === 0) {
           const providers = [...new Set(rows.map(row => row.provider))].join('、')
-          return `provider "${args.provider}" 下没有模型；可用的 provider：${providers}`
+          return `provider "${providerFilter}" 下没有模型；可用的 provider：${providers}`
         }
-        if (typeof args.model === 'string' && args.model !== '') {
-          const hit = matchRoute(`${args.provider}/${args.model}`, scoped)
+        if (typeof args.model === 'string' && args.model.trim() !== '') {
+          const hit = matchRoute(`${scoped[0].provider}/${args.model.trim()}`, scoped)
           if (hit.error) return `${hit.error}\n\n${renderRoutes(scoped, 80)}`
           const info = await llm.resolveModelInfo(hit.route.provider, hit.route.model, exec.signal)
           const efforts = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts : []
+          const defaultNote = typeof info?.reasoning?.defaultEffort === 'string' ? `；默认 ${info.reasoning.defaultEffort}` : ''
           const suffix = efforts.length === 0
             ? '该模型不支持思考强度。'
-            : `思考强度：${efforts.map(item => `${item.id}${item.name && item.name !== item.id ? `（${item.name}）` : ''}`).join('、')}；默认 ${info.reasoning.defaultEffort}`
+            : `思考强度：${efforts.map(item => `${item.id}${item.name && item.name !== item.id ? `（${item.name}）` : ''}`).join('、')}${defaultNote}`
           return `${hit.route.provider}/${hit.route.model}\n${String(info?.description ?? '').trim()}\n${suffix}`.trim()
+        }
+        if (typeof args.query === 'string' && args.query.trim() !== '') {
+          const hit = matchRoute(args.query, scoped)
+          if (hit.error) return `${hit.error}\n\n${renderRoutes(scoped, 40)}`
+          return `最佳匹配：${hit.route.provider}/${hit.route.model}`
         }
         return renderRoutes(scoped, 400)
       }
 
-      if (typeof args.query === 'string' && args.query !== '') {
+      if (typeof args.query === 'string' && args.query.trim() !== '') {
         const hit = matchRoute(args.query, rows)
         if (hit.error) return `${hit.error}\n\n${renderRoutes(rows, 40)}`
         return `最佳匹配：${hit.route.provider}/${hit.route.model}`

@@ -16,9 +16,9 @@
  *   node zcode/bin/install-zcode.mjs --uninstall        # 移除 hook 条目与插件目录
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -26,8 +26,16 @@ const pluginSource = resolve(here, '..')
 const argv = process.argv.slice(2)
 const has = name => argv.includes(`--${name}`)
 const argOf = name => {
+  const prefix = `--${name}=`
+  const inline = argv.find(item => item.startsWith(prefix))
+  if (inline !== undefined) {
+    const value = inline.slice(prefix.length)
+    return value === '' || value.startsWith('--') ? undefined : value
+  }
   const index = argv.indexOf(`--${name}`)
-  return index >= 0 ? argv[index + 1] : undefined
+  const value = index >= 0 ? argv[index + 1] : undefined
+  // `--plugin-dir --dry-run` 或 `--plugin-dir ""` 不能把开关/空串当成目录（空串会 resolve 成 cwd）
+  return value === undefined || value === '' || value.startsWith('--') ? undefined : value
 }
 
 const dryRun = has('dry-run')
@@ -36,7 +44,7 @@ const withAgents = !has('no-agents')
 const withUserHooks = !has('no-user-hooks')
 const withReadOnly = !has('no-readonly')
 
-const zcodeHome = process.env.ZCODE_HOME ?? join(homedir(), '.zcode')
+const zcodeHome = process.env.ZCODE_HOME?.trim() || join(homedir(), '.zcode')
 const pluginDir = argOf('plugin-dir') === undefined
   ? join(zcodeHome, 'plugins', 'subagent-model-switch')
   : resolve(argOf('plugin-dir'))
@@ -50,12 +58,34 @@ function say(line) {
 }
 
 function readConfig() {
+  if (!existsSync(configPath)) return {}
+  let parsed
   try {
-    const parsed = JSON.parse(readFileSync(configPath, 'utf8'))
-    return typeof parsed === 'object' && parsed !== null ? parsed : {}
-  } catch {
-    return {}
+    parsed = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (error) {
+    // 解析失败时绝不能当成空配置继续：后面的写回会把用户原有配置整个覆盖掉
+    throw new Error(`${configPath} 不是合法 JSON（${error?.message ?? error}），为防覆盖用户配置已中止；请先修好或备份后再运行`)
   }
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : {}
+}
+
+function normPath(p) {
+  const resolved = resolve(p)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isSameOrInside(parent, child) {
+  const rel = relative(normPath(parent), normPath(child))
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+function isSameSource() {
+  return normPath(pluginDir) === normPath(pluginSource)
+}
+
+/** 插件目录与源目录重叠（相同、父目录含根路径、或子目录）时不能 rm / cp。 */
+function overlapsSource() {
+  return isSameOrInside(pluginDir, pluginSource) || isSameOrInside(pluginSource, pluginDir)
 }
 
 function writeConfig(config) {
@@ -96,7 +126,7 @@ function isOurs(group) {
 }
 
 function patchHooks(config, entries) {
-  const hooks = typeof config.hooks === 'object' && config.hooks !== null ? { ...config.hooks } : {}
+  const hooks = typeof config.hooks === 'object' && config.hooks !== null && !Array.isArray(config.hooks) ? { ...config.hooks } : {}
   for (const event of Object.keys(entries)) {
     const kept = Array.isArray(hooks[event]) ? hooks[event].filter(group => !isOurs(group)) : []
     hooks[event] = [...kept, ...entries[event]]
@@ -106,7 +136,7 @@ function patchHooks(config, entries) {
 }
 
 function stripHooks(config) {
-  if (typeof config.hooks !== 'object' || config.hooks === null) return config
+  if (typeof config.hooks !== 'object' || config.hooks === null || Array.isArray(config.hooks)) return config
   const hooks = { ...config.hooks }
   for (const event of Object.keys(hooks)) {
     if (!Array.isArray(hooks[event])) continue
@@ -117,6 +147,13 @@ function stripHooks(config) {
 }
 
 function copyPlugin() {
+  if (isSameSource()) {
+    say(`  插件目录与源目录相同（${pluginDir}），跳过复制`)
+    return
+  }
+  if (overlapsSource()) {
+    throw new Error(`插件目录（${pluginDir}）与源目录（${pluginSource}）存在父子重叠，为防破坏源码或写入失效 hook 路径已中止`)
+  }
   if (dryRun) {
     say(`[dry-run] 复制 ${pluginSource} -> ${pluginDir}`)
     return
@@ -131,8 +168,12 @@ async function generateAdapters() {
   const manifestPath = join(pluginDir, 'models.json')
   let models = []
   try {
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    models = Array.isArray(parsed.models) ? parsed.models.map(item => (typeof item === 'string' ? { id: item } : item)).filter(item => item?.id) : []
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''))
+    models = Array.isArray(parsed.models)
+      ? parsed.models
+        .map(item => (typeof item === 'string' ? { id: item.trim() } : item && typeof item.id === 'string' ? { ...item, id: item.id.trim() } : null))
+        .filter(item => item?.id)
+      : []
   } catch {
     models = []
   }
@@ -149,7 +190,7 @@ async function generateAdapters() {
 
 function listAdapters() {
   try {
-    return readdirSync(join(zcodeHome, 'agents')).filter(file => file.startsWith('sm-')).length
+    return readdirSync(join(zcodeHome, 'agents')).filter(file => file.startsWith('sm-') && file.endsWith('.md')).length
   } catch {
     return 0
   }
@@ -161,9 +202,11 @@ async function main() {
   say(`node：${nodePath}`)
 
   if (uninstall) {
-    const config = readConfig()
-    writeConfig(stripHooks(config))
-    if (!dryRun && existsSync(pluginDir)) rmSync(pluginDir, { recursive: true, force: true })
+    if (existsSync(configPath)) writeConfig(stripHooks(readConfig()))
+    if (!dryRun && existsSync(pluginDir)) {
+      if (overlapsSource()) say(`  插件目录与源目录重叠（${pluginDir}），不删除`)
+      else rmSync(pluginDir, { recursive: true, force: true })
+    }
     say(`已移除用户级 hooks 条目${dryRun ? '（dry-run）' : ''}与插件目录。~/.zcode/agents/sm-*.md 保留，需要时手动删。`)
     return
   }

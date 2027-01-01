@@ -5,6 +5,9 @@
   "type": "module",
   "description": "让子代理按指定模型启动：用户口述模型名，AI 派发子代理时自动带上 model/思考强度。同一份包同时提供 ZCode 插件（hooks + agents + commands）与 dsh 插件（cordis bundle）。",
   "main": "./index.js",
+  "scripts": {
+    "test": "node test/selftest.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./lib/resolve.js": "./lib/resolve.js",

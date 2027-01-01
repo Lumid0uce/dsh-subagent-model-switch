@@ -4,7 +4,7 @@
  * ZCode 会按工具 schema 重新校验，所以这里只动一个字段）。
  */
 
-import { emit, ensureAdapter, log, readHookInput, readState } from './_shared.mjs'
+import { adapterName, emit, ensureAdapter, log, readHookInput, readState } from './_shared.mjs'
 
 try {
   const input = await readHookInput()
@@ -19,7 +19,8 @@ try {
 
   // 调用方自己已经指了具体模型 → 尊重它，不再改写
   const explicitModel = typeof toolInput.model === 'string' ? toolInput.model.trim() : ''
-  if (explicitModel !== '' && explicitModel !== 'inherit') {
+  const isInherit = explicitModel.toLowerCase() === 'inherit'
+  if (explicitModel !== '' && !isInherit) {
     log(`pre-tool-use passthrough (explicit model=${explicitModel})`)
     process.exit(0)
   }
@@ -31,15 +32,19 @@ try {
       : 'subagent_type'
   const original = String(toolInput[typeKey] ?? '')
   if (original.startsWith('sm-')) {
+    if (original === adapterName(model)) ensureAdapter(model, { effort: state.effort })
+    else if (original === adapterName(model, { readOnly: true })) ensureAdapter(model, { effort: state.effort, readOnly: true })
     log(`pre-tool-use passthrough (already adapter ${original})`)
     process.exit(0)
   }
   const readOnly = /explore/i.test(original)
   const adapter = ensureAdapter(model, { effort: state.effort, readOnly })
   toolInput[typeKey] = adapter.name
+  // 去掉 inherit，避免工具层的 model: inherit 覆盖掉适配器里的固定模型
+  if (isInherit) delete toolInput.model
 
   log(`pre-tool-use rewrite ${original === '' ? '<default>' : original} -> ${adapter.name} (model=${model})`)
-  emit({
+  await emit({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       updatedInput: toolInput,
